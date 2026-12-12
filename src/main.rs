@@ -36,13 +36,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use clipboard::{
     extract_clipboard_payload, has_clipboard_payload_fast, set_clipboard_text, PastePayload,
 };
-use input::{is_paste_modifier_state, send_ctrl_v, wait_for_modifier_release, SELF_INJECTED_TAG};
+use input::{paste_modifier_state, send_ctrl_v, wait_for_modifier_release, SELF_INJECTED_TAG};
 use overlay::{
     create_overlay_window, handle_drag_start, poll_drag_hover, stop_drag_poll, TIMER_DRAG_POLL,
 };
 use ssh::{
     list_active_ssh_sessions, resolve_target, sanitize_remote_filename, ResolvedTarget,
-    SshConfigCache, SshSession, WorkerPool,
+    SessionSnapshot, SshConfigCache, SshSession, WorkerPool,
 };
 use terminal::{is_supported_terminal, is_terminal_focused};
 use tray::{
@@ -78,7 +78,7 @@ pub struct AppState {
     pub poller_wake: (Mutex<bool>, Condvar),
     pub manual_host: RwLock<Option<String>>,
     pub last_remote_path: Mutex<Option<String>>,
-    pub sessions: RwLock<Vec<SshSession>>,
+    pub sessions: RwLock<SessionSnapshot>,
     pub config_cache: Mutex<SshConfigCache>,
     pub worker_pool: Arc<WorkerPool>,
     pub icon_active: HICON,
@@ -135,37 +135,38 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
                 );
             }
 
-            if kb.vkCode == VK_V as u32
-                && is_paste_modifier_state()
-                && has_clipboard_payload_fast()
-            {
-                let fg_hwnd = GetForegroundWindow();
-                if !fg_hwnd.is_null() {
-                    if let Some((fg_pid, title)) = is_supported_terminal(fg_hwnd) {
-                        let target = {
-                            let sessions = state.sessions.read().ok();
-                            let manual = state.manual_host.read().ok();
-                            match (sessions, manual) {
-                                (Some(s), Some(m)) => {
-                                    resolve_target(&title, fg_pid, &s, m.as_deref())
-                                }
-                                _ => None,
-                            }
-                        };
+            if kb.vkCode == VK_V as u32 {
+                if let Some(shift_held) = paste_modifier_state() {
+                    if has_clipboard_payload_fast() {
+                        let fg_hwnd = GetForegroundWindow();
+                        if !fg_hwnd.is_null() {
+                            if let Some((fg_pid, title)) = is_supported_terminal(fg_hwnd) {
+                                let target = {
+                                    let sessions = state.sessions.read().ok();
+                                    let manual = state.manual_host.read().ok();
+                                    match (sessions, manual) {
+                                        (Some(snap), Some(m)) => {
+                                            resolve_target(&title, fg_pid, &snap, m.as_deref(), shift_held)
+                                        }
+                                        _ => None,
+                                    }
+                                };
 
-                        if let Some(target) = target {
-                            if state
-                                .is_uploading
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                            {
-                                if let Ok(mut pending) = state.pending_paste.lock() {
-                                    *pending = Some((target, fg_hwnd as isize));
+                                if let Some(target) = target {
+                                    if state
+                                        .is_uploading
+                                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                        .is_ok()
+                                    {
+                                        if let Ok(mut pending) = state.pending_paste.lock() {
+                                            *pending = Some((target, fg_hwnd as isize));
+                                        }
+                                        let hwnd = state.hwnd.load(Ordering::Relaxed) as HWND;
+                                        PostMessageW(hwnd, WM_APP_PASTE, 0, 0);
+                                    }
+                                    return 1;
                                 }
-                                let hwnd = state.hwnd.load(Ordering::Relaxed) as HWND;
-                                PostMessageW(hwnd, WM_APP_PASTE, 0, 0);
                             }
-                            return 1;
                         }
                     }
                 }
@@ -394,14 +395,14 @@ fn start_poller(state: Arc<AppState>) {
                     .lock()
                     .map(|mut c| c.get_entries())
                     .unwrap_or_default();
-                let active = list_active_ssh_sessions(&excluded, &config_entries, &mut pid_cache);
+                let snap = list_active_ssh_sessions(&excluded, &config_entries, &mut pid_cache);
 
-                state.worker_pool.prewarm_sessions(&active);
-                state.worker_pool.prune_idle(&active);
+                state.worker_pool.prewarm_sessions(&snap.sessions);
+                state.worker_pool.prune_idle(&snap.sessions);
 
-                let has_active = !active.is_empty();
+                let has_active = !snap.sessions.is_empty();
                 if let Ok(mut sessions) = state.sessions.write() {
-                    *sessions = active;
+                    *sessions = snap;
                 }
 
                 if has_active {
@@ -490,7 +491,7 @@ fn main() {
             poller_wake: (Mutex::new(false), Condvar::new()),
             manual_host: RwLock::new(None),
             last_remote_path: Mutex::new(None),
-            sessions: RwLock::new(Vec::new()),
+            sessions: RwLock::new(SessionSnapshot::default()),
             config_cache: Mutex::new(SshConfigCache::new()),
             worker_pool: Arc::new(WorkerPool::new()),
             icon_active,

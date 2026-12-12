@@ -89,7 +89,7 @@ pub fn handle_drag_start(state: &AppState, main_hwnd: HWND) {
         || state
             .sessions
             .read()
-            .map(|s| !s.is_empty())
+            .map(|s| !s.sessions.is_empty())
             .unwrap_or(false);
     if has_any_target {
         unsafe { SetTimer(main_hwnd, TIMER_DRAG_POLL, 50, None) };
@@ -155,7 +155,7 @@ pub fn poll_drag_hover(state: &AppState, main_hwnd: HWND) {
             let sessions = state.sessions.read().ok();
             let manual = state.manual_host.read().ok();
             match (sessions, manual) {
-                (Some(s), Some(m)) => resolve_target(&title, term_pid, &s, m.as_deref()),
+                (Some(snap), Some(m)) => resolve_target(&title, term_pid, &snap, m.as_deref(), true),
                 _ => None,
             }
         };

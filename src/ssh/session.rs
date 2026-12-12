@@ -238,18 +238,36 @@ pub fn parse_ssh_session(
     })
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SessionSnapshot {
+    pub sessions: Vec<SshSession>,
+    pub window_ssh_only: HashMap<u32, bool>,
+}
+
+fn is_shell_exe(exe_name: &str) -> bool {
+    exe_name.eq_ignore_ascii_case("pwsh.exe")
+        || exe_name.eq_ignore_ascii_case("powershell.exe")
+        || exe_name.eq_ignore_ascii_case("cmd.exe")
+        || exe_name.eq_ignore_ascii_case("wsl.exe")
+        || exe_name.eq_ignore_ascii_case("bash.exe")
+        || exe_name.eq_ignore_ascii_case("zsh.exe")
+        || exe_name.eq_ignore_ascii_case("fish.exe")
+        || exe_name.eq_ignore_ascii_case("nu.exe")
+}
+
 pub fn list_active_ssh_sessions(
     excluded_pids: &HashSet<u32>,
     config_entries: &[SshHostEntry],
     cache: &mut HashMap<u32, SshSession>,
-) -> Vec<SshSession> {
+) -> SessionSnapshot {
     let mut live_pids = HashSet::new();
     let mut parent_map: HashMap<u32, u32> = HashMap::new();
+    let mut shell_counts: HashMap<u32, usize> = HashMap::new();
     let mut newly_added = Vec::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
         cache.clear();
-        return Vec::new();
+        return SessionSnapshot::default();
     }
 
     let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
@@ -258,20 +276,21 @@ pub fn list_active_ssh_sessions(
     if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
         loop {
             let pid = entry.th32ProcessID;
-            parent_map.insert(pid, entry.th32ParentProcessID);
+            let ppid = entry.th32ParentProcessID;
+            parent_map.insert(pid, ppid);
 
-            if !excluded_pids.contains(&pid) {
-                let exe_name = utf16_cstr_to_string(&entry.szExeFile);
-                if exe_name.eq_ignore_ascii_case("ssh.exe") {
-                    live_pids.insert(pid);
-                    if !cache.contains_key(&pid) {
-                        if let Some((cmd, started_at)) = read_process_info(pid) {
-                            if let Some(session) =
-                                parse_ssh_session(pid, &cmd, started_at, config_entries)
-                            {
-                                cache.insert(pid, session);
-                                newly_added.push(pid);
-                            }
+            let exe_name = utf16_cstr_to_string(&entry.szExeFile);
+            if is_shell_exe(&exe_name) {
+                *shell_counts.entry(ppid).or_insert(0) += 1;
+            } else if !excluded_pids.contains(&pid) && exe_name.eq_ignore_ascii_case("ssh.exe") {
+                live_pids.insert(pid);
+                if !cache.contains_key(&pid) {
+                    if let Some((cmd, started_at)) = read_process_info(pid) {
+                        if let Some(session) =
+                            parse_ssh_session(pid, &cmd, started_at, config_entries)
+                        {
+                            cache.insert(pid, session);
+                            newly_added.push(pid);
                         }
                     }
                 }
@@ -290,7 +309,25 @@ pub fn list_active_ssh_sessions(
         }
     }
     cache.retain(|pid, _| live_pids.contains(pid));
-    cache.values().cloned().collect()
+
+    let sessions: Vec<SshSession> = cache.values().cloned().collect();
+    let mut ssh_counts: HashMap<u32, usize> = HashMap::new();
+    for s in &sessions {
+        for &anc in &s.ancestor_pids {
+            *ssh_counts.entry(anc).or_insert(0) += 1;
+        }
+    }
+
+    let mut window_ssh_only = HashMap::new();
+    for (anc_pid, ssh_cnt) in ssh_counts {
+        let shell_cnt = shell_counts.get(&anc_pid).copied().unwrap_or(0);
+        window_ssh_only.insert(anc_pid, ssh_cnt >= shell_cnt);
+    }
+
+    SessionSnapshot {
+        sessions,
+        window_ssh_only,
+    }
 }
 
 fn collect_ancestors(start_pid: u32, parent_map: &HashMap<u32, u32>) -> Vec<u32> {
@@ -420,8 +457,9 @@ fn read_remote_struct<T>(handle: HANDLE, addr: usize, out: &mut T) -> bool {
 pub fn resolve_target(
     window_title: &str,
     fg_pid: u32,
-    sessions: &[SshSession],
+    snapshot: &SessionSnapshot,
     manual_override: Option<&str>,
+    allow_unmatched_fallback: bool,
 ) -> Option<ResolvedTarget> {
     if let Some(host) = manual_override.filter(|s| !s.is_empty()) {
         return Some(ResolvedTarget {
@@ -431,7 +469,7 @@ pub fn resolve_target(
         });
     }
 
-    if sessions.is_empty() {
+    if snapshot.sessions.is_empty() {
         return None;
     }
 
@@ -439,7 +477,7 @@ pub fn resolve_target(
     let mut best: Option<&SshSession> = None;
     let mut best_score = 0u32;
 
-    for s in sessions {
+    for s in &snapshot.sessions {
         if fg_pid != 0 && !s.ancestor_pids.contains(&fg_pid) {
             continue;
         }
@@ -451,6 +489,18 @@ pub fn resolve_target(
     }
 
     let chosen = best?;
+    if best_score == 0 {
+        let ssh_only = fg_pid == 0
+            || snapshot
+                .window_ssh_only
+                .get(&fg_pid)
+                .copied()
+                .unwrap_or(false);
+        if !allow_unmatched_fallback && !ssh_only {
+            return None;
+        }
+    }
+
     Some(ResolvedTarget {
         destination: chosen.raw_destination.clone(),
         extra_args: chosen.preserved_flags.clone(),
@@ -537,24 +587,35 @@ mod tests {
         s1.ancestor_pids = vec![10, 1];
         let mut s2 = parse_ssh_session(102, "ssh gpu-node", 200, &entries).unwrap();
         s2.ancestor_pids = vec![10, 1];
-        let sessions = vec![s1, s2];
 
-        assert!(resolve_target("Windows PowerShell", 1, &[], None).is_none());
-        assert!(resolve_target("Windows PowerShell", 999, &sessions, None).is_none());
+        let empty_snap = SessionSnapshot::default();
+        assert!(resolve_target("Windows PowerShell", 1, &empty_snap, None, true).is_none());
 
-        let cmd_fallback =
-            resolve_target(r"C:\WINDOWS\system32\cmd.exe", 1, &sessions, None).unwrap();
-        assert_eq!(cmd_fallback.destination, "gpu-node");
+        let mut mixed_snap = SessionSnapshot {
+            sessions: vec![s1, s2],
+            window_ssh_only: HashMap::new(),
+        };
+        mixed_snap.window_ssh_only.insert(1, false);
+
+        assert!(resolve_target("Windows PowerShell", 999, &mixed_snap, None, true).is_none());
+        assert!(resolve_target("Complete Final IPE and PDR |", 1, &mixed_snap, None, false).is_none());
+
+        let shift_fallback =
+            resolve_target("Complete Final IPE and PDR |", 1, &mixed_snap, None, true).unwrap();
+        assert_eq!(shift_fallback.destination, "gpu-node");
 
         let matched =
-            resolve_target("alice@devbox.example.com: ~/lab", 1, &sessions, None).unwrap();
+            resolve_target("alice@devbox.example.com: ~/lab", 1, &mixed_snap, None, false).unwrap();
         assert_eq!(matched.destination, "devbox");
 
-        let generic = resolve_target("claude (tmux)", 1, &sessions, None).unwrap();
-        assert_eq!(generic.destination, "gpu-node");
+        mixed_snap.window_ssh_only.insert(1, true);
+        let ssh_only_fallback =
+            resolve_target("claude (tmux)", 1, &mixed_snap, None, false).unwrap();
+        assert_eq!(ssh_only_fallback.destination, "gpu-node");
 
         let manual =
-            resolve_target("Windows PowerShell", 999, &sessions, Some("workstation")).unwrap();
+            resolve_target("Windows PowerShell", 999, &mixed_snap, Some("workstation"), false)
+                .unwrap();
         assert_eq!(manual.destination, "workstation");
     }
 

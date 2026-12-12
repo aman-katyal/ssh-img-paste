@@ -9,13 +9,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 pub const SELF_INJECTED_TAG: usize = 0x5349_5054;
 
-pub fn is_paste_modifier_state() -> bool {
+pub fn paste_modifier_state() -> Option<bool> {
     unsafe {
         let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+        let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
         let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
         let lwin = (GetKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0;
         let rwin = (GetKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0;
-        ctrl && !alt && !lwin && !rwin
+        if ctrl && !alt && !lwin && !rwin {
+            Some(shift)
+        } else {
+            None
+        }
     }
 }
 

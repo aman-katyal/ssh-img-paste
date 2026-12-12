@@ -182,7 +182,7 @@ pub fn show_context_menu(state: &AppState, hwnd: HWND) {
         let menu = CreatePopupMenu();
         let host_submenu = CreateMenu();
 
-        let session_count = state.sessions.read().map(|s| s.len()).unwrap_or(0);
+        let session_count = state.sessions.read().map(|s| s.sessions.len()).unwrap_or(0);
         let manual = state.manual_host.read().ok().and_then(|m| m.clone());
         let mode_label = manual.as_deref().unwrap_or("Auto");
         let status_text = format!("SSH sessions: {} | Target: {}", session_count, mode_label);
