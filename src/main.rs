@@ -11,7 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{copy_nonoverlapping, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ extern "system" {
         lp_name: *const u16,
     ) -> HANDLE;
 }
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYEVENTF_KEYUP, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
@@ -57,10 +58,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowTextW, GetWindowThreadProcessId,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO,
-    KBDLLHOOKSTRUCT, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_KEYBOARD_LL, WM_APP, WM_DESTROY,
-    WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
+    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, EVENT_SYSTEM_FOREGROUND, HHOOK, HICON,
+    ICONINFO, KBDLLHOOKSTRUCT, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP,
+    WM_DESTROY, WM_KEYDOWN, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use ssh::{
@@ -77,6 +78,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_PASTE: u32 = WM_APP + 2;
 const WM_APP_UPLOAD_DONE: u32 = WM_APP + 3;
 const WM_APP_UPLOAD_ERR: u32 = WM_APP + 4;
+const WM_APP_QUIT: u32 = WM_APP + 5;
 
 const TRAY_ICON_ID: u32 = 1;
 const SELF_INJECTED_TAG: usize = 0x5349_5054;
@@ -90,8 +92,11 @@ const CMD_HOST_BASE: u32 = 2001;
 struct AppState {
     hwnd: AtomicIsize,
     hook: AtomicIsize,
+    win_event_hook: AtomicIsize,
     paused: AtomicBool,
     is_uploading: AtomicBool,
+    auto_exit: bool,
+    poller_wake: (Mutex<bool>, Condvar),
     manual_host: RwLock<Option<String>>,
     last_remote_path: Mutex<Option<String>>,
     sessions: RwLock<Vec<SshSession>>,
@@ -289,7 +294,7 @@ fn try_peek_single_image_drop() -> bool {
     }
 }
 
-fn is_supported_terminal(hwnd: HWND) -> Option<String> {
+fn is_supported_terminal(hwnd: HWND) -> Option<(u32, String)> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -331,7 +336,28 @@ fn is_supported_terminal(hwnd: HWND) -> Option<String> {
         } else {
             String::new()
         };
-        Some(title)
+        Some((pid, title))
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _h_win_event_hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND && !hwnd.is_null() && is_supported_terminal(hwnd).is_some()
+    {
+        if let Some(state) = APP_STATE.get() {
+            let (lock, cvar) = &state.poller_wake;
+            if let Ok(mut wake) = lock.lock() {
+                *wake = true;
+                cvar.notify_one();
+            }
+        }
     }
 }
 
@@ -346,13 +372,13 @@ unsafe extern "system" fn hook_callback(n_code: i32, w_param: WPARAM, l_param: L
             if kb.vkCode == VK_V as u32 && is_paste_modifier_state() && has_clipboard_image_fast() {
                 let fg_hwnd = GetForegroundWindow();
                 if !fg_hwnd.is_null() {
-                    if let Some(title) = is_supported_terminal(fg_hwnd) {
+                    if let Some((fg_pid, title)) = is_supported_terminal(fg_hwnd) {
                         let target = {
                             let sessions = state.sessions.read().ok();
                             let manual = state.manual_host.read().ok();
                             match (sessions, manual) {
                                 (Some(s), Some(m)) => {
-                                    resolve_target(&title, &s, m.as_deref())
+                                    resolve_target(&title, fg_pid, &s, m.as_deref())
                                 }
                                 _ => None,
                             }
@@ -808,10 +834,18 @@ unsafe extern "system" fn wnd_proc(
                 handle_upload_done_on_ui(state);
                 return 0;
             }
+            WM_APP_QUIT => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             WM_DESTROY => {
                 let hook = state.hook.swap(0, Ordering::Relaxed) as HHOOK;
                 if !hook.is_null() {
                     UnhookWindowsHookEx(hook);
+                }
+                let we_hook = state.win_event_hook.swap(0, Ordering::Relaxed) as HWINEVENTHOOK;
+                if !we_hook.is_null() {
+                    UnhookWinEvent(we_hook);
                 }
                 let mut nid: NOTIFYICONDATAW = zeroed();
                 nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -833,6 +867,7 @@ fn start_poller(state: Arc<AppState>) {
         .stack_size(128 * 1024)
         .spawn(move || {
             let mut pid_cache: HashMap<u32, SshSession> = HashMap::new();
+            let mut idle_since: Option<Instant> = None;
             loop {
                 let excluded: HashSet<u32> = state.worker_pool.worker_pids_snapshot();
                 let config_entries = state
@@ -850,12 +885,35 @@ fn start_poller(state: Arc<AppState>) {
                     *sessions = active;
                 }
 
-                let sleep_ms = if has_active || is_terminal_focused() {
-                    1500
-                } else {
-                    5000
-                };
-                thread::sleep(Duration::from_millis(sleep_ms));
+                if has_active {
+                    idle_since = None;
+                } else if state.auto_exit {
+                    let start = *idle_since.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= Duration::from_secs(60) {
+                        let hwnd = state.hwnd.load(Ordering::Relaxed) as HWND;
+                        unsafe { PostMessageW(hwnd, WM_APP_QUIT, 0, 0) };
+                        return;
+                    }
+                }
+
+                let (lock, cvar) = &state.poller_wake;
+                if let Ok(mut wake) = lock.lock() {
+                    *wake = false;
+                    if has_active || is_terminal_focused() {
+                        let _ = cvar.wait_timeout(wake, Duration::from_millis(1500));
+                    } else if state.auto_exit {
+                        let elapsed = idle_since.map_or(Duration::ZERO, |t| t.elapsed());
+                        let rem = Duration::from_secs(60).saturating_sub(elapsed);
+                        let _ = cvar.wait_timeout(wake, rem.max(Duration::from_millis(250)));
+                    } else {
+                        while !*wake {
+                            wake = match cvar.wait(wake) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                    }
+                }
             }
         });
 }
@@ -904,11 +962,16 @@ fn main() {
         let icon_paused = create_circle_icon(149, 165, 166);
         let icon_uploading = create_circle_icon(241, 196, 15);
 
+        let auto_exit = std::env::args().any(|a| a.eq_ignore_ascii_case("--auto-exit"));
+
         let state = Arc::new(AppState {
             hwnd: AtomicIsize::new(hwnd as isize),
             hook: AtomicIsize::new(0),
+            win_event_hook: AtomicIsize::new(0),
             paused: AtomicBool::new(false),
             is_uploading: AtomicBool::new(false),
+            auto_exit,
+            poller_wake: (Mutex::new(false), Condvar::new()),
             manual_host: RwLock::new(None),
             last_remote_path: Mutex::new(None),
             sessions: RwLock::new(Vec::new()),
@@ -942,6 +1005,17 @@ fn main() {
                 true,
             );
         }
+
+        let we_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        state.win_event_hook.store(we_hook as isize, Ordering::Relaxed);
 
         start_poller(Arc::clone(&state));
 

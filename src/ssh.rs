@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::mem::{size_of, zeroed};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -15,6 +16,18 @@ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *const std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
@@ -67,6 +80,7 @@ pub struct SshSession {
     pub user: Option<String>,
     pub preserved_flags: Vec<String>,
     pub started_at: u64,
+    pub ancestor_pids: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -363,6 +377,7 @@ pub fn parse_ssh_session(
         user,
         preserved_flags: preserved,
         started_at,
+        ancestor_pids: Vec::new(),
     })
 }
 
@@ -372,6 +387,8 @@ pub fn list_active_ssh_sessions(
     cache: &mut HashMap<u32, SshSession>,
 ) -> Vec<SshSession> {
     let mut live_pids = HashSet::new();
+    let mut parent_map: HashMap<u32, u32> = HashMap::new();
+    let mut newly_added = Vec::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
         cache.clear();
@@ -384,6 +401,8 @@ pub fn list_active_ssh_sessions(
     if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
         loop {
             let pid = entry.th32ProcessID;
+            parent_map.insert(pid, entry.th32ParentProcessID);
+
             if !excluded_pids.contains(&pid) {
                 let exe_name = utf16_cstr_to_string(&entry.szExeFile);
                 if exe_name.eq_ignore_ascii_case("ssh.exe") {
@@ -394,6 +413,7 @@ pub fn list_active_ssh_sessions(
                                 parse_ssh_session(pid, &cmd, started_at, config_entries)
                             {
                                 cache.insert(pid, session);
+                                newly_added.push(pid);
                             }
                         }
                     }
@@ -407,8 +427,29 @@ pub fn list_active_ssh_sessions(
     }
 
     unsafe { CloseHandle(snapshot) };
+    for pid in newly_added {
+        if let Some(session) = cache.get_mut(&pid) {
+            session.ancestor_pids = collect_ancestors(pid, &parent_map);
+        }
+    }
     cache.retain(|pid, _| live_pids.contains(pid));
     cache.values().cloned().collect()
+}
+
+fn collect_ancestors(start_pid: u32, parent_map: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut ancestors = Vec::new();
+    let mut cur = start_pid;
+    for _ in 0..16 {
+        let Some(&ppid) = parent_map.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == cur || ancestors.contains(&ppid) {
+            break;
+        }
+        ancestors.push(ppid);
+        cur = ppid;
+    }
+    ancestors
 }
 
 fn utf16_cstr_to_string(buf: &[u16]) -> String {
@@ -521,6 +562,7 @@ fn read_remote_struct<T>(handle: HANDLE, addr: usize, out: &mut T) -> bool {
 
 pub fn resolve_target(
     window_title: &str,
+    fg_pid: u32,
     sessions: &[SshSession],
     manual_override: Option<&str>,
 ) -> Option<ResolvedTarget> {
@@ -541,6 +583,9 @@ pub fn resolve_target(
     let mut best_score = 0u32;
 
     for s in sessions {
+        if fg_pid != 0 && !s.ancestor_pids.contains(&fg_pid) {
+            continue;
+        }
         let score = score_session(&title_lower, s);
         if score > best_score || (score == best_score && best.map_or(true, |b| is_newer(s, b))) {
             best_score = score;
@@ -595,6 +640,54 @@ fn score_session(title_lower: &str, s: &SshSession) -> u32 {
     score
 }
 
+pub struct JobObject {
+    handle: HANDLE,
+}
+
+unsafe impl Send for JobObject {}
+unsafe impl Sync for JobObject {}
+
+impl JobObject {
+    pub fn new() -> Option<Self> {
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+
+    pub fn assign(&self, child: &Child) {
+        unsafe {
+            let proc_handle = child.as_raw_handle() as HANDLE;
+            let _ = AssignProcessToJobObject(self.handle, proc_handle);
+        }
+    }
+}
+
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 struct PersistentWorker {
     pid: u32,
     child: Child,
@@ -605,7 +698,11 @@ struct PersistentWorker {
 }
 
 impl PersistentWorker {
-    fn spawn(target: &TargetKey, worker_pids: &Arc<Mutex<HashSet<u32>>>) -> Result<Self, String> {
+    fn spawn(
+        target: &TargetKey,
+        worker_pids: &Arc<Mutex<HashSet<u32>>>,
+        job: Option<&JobObject>,
+    ) -> Result<Self, String> {
         let ssh_exe = find_ssh_exe();
         let mut cmd = Command::new(&ssh_exe);
         cmd.creation_flags(CREATE_NO_WINDOW)
@@ -620,7 +717,7 @@ impl PersistentWorker {
             ])
             .args(&target.extra_args)
             .arg(&target.destination)
-            .arg("umask 077; while IFS=' ' read -r p n; do head -c \"$n\" > \"$p\" && printf 'OK\\n'; done")
+            .arg("umask 077; printf 'READY\\n'; while IFS=' ' read -r p n; do head -c \"$n\" > \"$p\" && printf 'OK\\n'; done")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -628,6 +725,10 @@ impl PersistentWorker {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start ssh.exe: {}", e))?;
+
+        if let Some(j) = job {
+            j.assign(&child);
+        }
 
         let pid = child.id();
         if let Ok(mut set) = worker_pids.lock() {
@@ -693,14 +794,33 @@ impl PersistentWorker {
                 }
             });
 
-        Ok(Self {
+        let worker = Self {
             pid,
             child,
             stdin: BufWriter::with_capacity(64 * 1024, stdin),
             ack_rx,
             stderr_buf,
             last_used: Instant::now(),
-        })
+        };
+
+        match worker.ack_rx.recv_timeout(Duration::from_secs(6)) {
+            Ok(Ok(ref line)) if line == "READY" => Ok(worker),
+            Ok(Ok(other)) => {
+                let msg = worker.with_stderr(format!("Unexpected SSH handshake: {}", other));
+                worker.kill(worker_pids);
+                Err(msg)
+            }
+            Ok(Err(e)) => {
+                let msg = worker.with_stderr(e);
+                worker.kill(worker_pids);
+                Err(msg)
+            }
+            Err(_) => {
+                let msg = worker.with_stderr("SSH handshake timed out after 6s".to_string());
+                worker.kill(worker_pids);
+                Err(msg)
+            }
+        }
     }
 
     fn send_file(&mut self, remote_path: &str, bytes: &[u8]) -> Result<(), String> {
@@ -750,6 +870,7 @@ pub struct WorkerPool {
     connecting: Mutex<HashSet<TargetKey>>,
     failed_cooldown: Mutex<HashMap<TargetKey, Instant>>,
     worker_pids: Arc<Mutex<HashSet<u32>>>,
+    job: Option<JobObject>,
 }
 
 impl WorkerPool {
@@ -759,6 +880,7 @@ impl WorkerPool {
             connecting: Mutex::new(HashSet::new()),
             failed_cooldown: Mutex::new(HashMap::new()),
             worker_pids: Arc::new(Mutex::new(HashSet::new())),
+            job: JobObject::new(),
         }
     }
 
@@ -810,7 +932,7 @@ impl WorkerPool {
             let _ = thread::Builder::new()
                 .stack_size(128 * 1024)
                 .spawn(move || {
-                    let res = PersistentWorker::spawn(&key, &pool.worker_pids);
+                    let res = PersistentWorker::spawn(&key, &pool.worker_pids, pool.job.as_ref());
                     match res {
                         Ok(worker) => {
                             if let Ok(mut workers) = pool.workers.lock() {
@@ -864,7 +986,7 @@ impl WorkerPool {
             }
         }
 
-        let mut fresh = PersistentWorker::spawn(&key, &self.worker_pids)?;
+        let mut fresh = PersistentWorker::spawn(&key, &self.worker_pids, self.job.as_ref())?;
         match fresh.send_file(remote_path, bytes) {
             Ok(()) => {
                 if let Ok(mut map) = self.workers.lock() {
@@ -893,13 +1015,15 @@ impl WorkerPool {
 
         let mut to_kill = Vec::new();
         if let Ok(mut map) = self.workers.lock() {
-            let stale: Vec<TargetKey> = map
-                .iter()
-                .filter(|(k, w)| {
-                    !active_keys.contains(k) && w.last_used.elapsed() > Duration::from_secs(30)
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
+            let mut stale = Vec::new();
+            for (k, w) in map.iter_mut() {
+                if !w.is_alive()
+                    || (!active_keys.contains(k)
+                        && w.last_used.elapsed() > Duration::from_secs(30))
+                {
+                    stale.push(k.clone());
+                }
+            }
 
             for k in stale {
                 if let Some(w) = map.remove(&k) {
@@ -991,25 +1115,34 @@ Host *
         let entries = parse_ssh_config_str(
             "Host devbox\n  HostName devbox.example.com\n  User alice\n",
         );
-        let s1 = parse_ssh_session(101, "ssh devbox", 100, &entries).unwrap();
-        let s2 = parse_ssh_session(102, "ssh gpu-node", 200, &entries).unwrap();
+        let mut s1 = parse_ssh_session(101, "ssh devbox", 100, &entries).unwrap();
+        s1.ancestor_pids = vec![10, 1];
+        let mut s2 = parse_ssh_session(102, "ssh gpu-node", 200, &entries).unwrap();
+        s2.ancestor_pids = vec![10, 1];
         let sessions = vec![s1, s2];
 
-        assert!(resolve_target("Windows PowerShell", &[], None).is_none());
+        assert!(resolve_target("Windows PowerShell", 1, &[], None).is_none());
+
+        assert!(resolve_target("Windows PowerShell", 999, &sessions, None).is_none());
 
         let cmd_fallback =
-            resolve_target(r"C:\WINDOWS\system32\cmd.exe", &sessions, None).unwrap();
+            resolve_target(r"C:\WINDOWS\system32\cmd.exe", 1, &sessions, None).unwrap();
         assert_eq!(cmd_fallback.destination, "gpu-node");
 
         let matched =
-            resolve_target("alice@devbox.example.com: ~/lab", &sessions, None).unwrap();
+            resolve_target("alice@devbox.example.com: ~/lab", 1, &sessions, None).unwrap();
         assert_eq!(matched.destination, "devbox");
 
-        let generic = resolve_target("claude (tmux)", &sessions, None).unwrap();
+        let generic = resolve_target("claude (tmux)", 1, &sessions, None).unwrap();
         assert_eq!(generic.destination, "gpu-node");
 
-        let manual = resolve_target("Windows PowerShell", &sessions, Some("workstation")).unwrap();
+        let manual = resolve_target("Windows PowerShell", 999, &sessions, Some("workstation")).unwrap();
         assert_eq!(manual.destination, "workstation");
+    }
+
+    #[test]
+    fn test_job_object_creation() {
+        assert!(JobObject::new().is_some());
     }
 
     #[test]

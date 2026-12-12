@@ -35,3 +35,6 @@ To remove auto-start:
 
 - Uses `ssh.exe -o BatchMode=yes`, so your SSH host needs key-based authentication (`ssh-agent` or passwordless/key auth).
 - Supports clipboard screenshots/bitmaps (`CF_DIB`) and single copied image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`).
+- **Portable SSH vs. local separation**: Matches `ssh.exe` sessions to the focused terminal window's process tree (so a separate local terminal window passes `Ctrl+V` through untouched).
+- **Zero-CPU idle & clean teardown**: Sleeps with 0% CPU when no SSH session is active and no terminal is focused (waking via `EVENT_SYSTEM_FOREGROUND`), verifies worker readiness with a `READY` handshake, reaps dead/idle workers, and binds workers to a Windows Job Object (`KILL_ON_JOB_CLOSE`).
+- **Optional `--auto-exit`**: Pass `.\SshImgPaste.exe --auto-exit` if you want the tray daemon itself to exit after 60s with no active SSH sessions.
