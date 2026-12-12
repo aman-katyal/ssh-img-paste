@@ -12,16 +12,15 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowW, GetAncestor, GetCursorPos, GetWindowRect,
-    KillTimer, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES, WM_PAINT, WNDCLASSW, WS_EX_ACCEPTFILES,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, KillTimer, RegisterClassW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES, WM_PAINT,
+    WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::clipboard::{collect_hdrop_files, PastePayload};
 use crate::ssh::resolve_target;
-use crate::terminal::{is_supported_terminal, root_window_at_cursor};
+use crate::terminal::{is_file_source_window, root_window_at_cursor, terminal_window_at_point};
 use crate::tray::{show_balloon, to_wide};
 use crate::{start_upload_payload, AppState, APP_STATE};
 
@@ -74,10 +73,8 @@ pub fn handle_drag_start(state: &AppState, main_hwnd: HWND) {
         return;
     }
 
-    let started_in_terminal = root_window_at_cursor()
-        .and_then(is_supported_terminal)
-        .is_some();
-    if started_in_terminal {
+    let started_in_file_source = root_window_at_cursor().map_or(false, is_file_source_window);
+    if !started_in_file_source {
         return;
     }
 
@@ -96,19 +93,10 @@ pub fn handle_drag_start(state: &AppState, main_hwnd: HWND) {
     }
 }
 
-fn is_ole_drag_active() -> bool {
-    let class = to_wide("SysDragImage");
-    unsafe { !FindWindowW(class.as_ptr(), null()).is_null() }
-}
-
 pub fn poll_drag_hover(state: &AppState, main_hwnd: HWND) {
     unsafe {
         if (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) == 0 {
             stop_drag_poll(state, main_hwnd);
-            return;
-        }
-        if !is_ole_drag_active() {
-            hide_overlay(state);
             return;
         }
 
@@ -117,45 +105,8 @@ pub fn poll_drag_hover(state: &AppState, main_hwnd: HWND) {
             return;
         }
 
-        let under = WindowFromPoint(pt);
-        if under.is_null() {
-            hide_overlay(state);
-            return;
-        }
-        let root = GetAncestor(under, GA_ROOT);
         let overlay = state.overlay_hwnd.load(Ordering::Relaxed) as HWND;
-
-        let term_hwnd = if root == overlay {
-            let existing = state
-                .drop_target
-                .lock()
-                .ok()
-                .and_then(|dt| dt.as_ref().map(|(_, h)| *h as HWND));
-            match existing {
-                Some(h) => {
-                    let mut r: RECT = zeroed();
-                    if GetWindowRect(h, &mut r) != 0
-                        && pt.x >= r.left
-                        && pt.x <= r.right
-                        && pt.y >= r.top
-                        && pt.y <= r.bottom
-                    {
-                        h
-                    } else {
-                        hide_overlay(state);
-                        return;
-                    }
-                }
-                None => {
-                    hide_overlay(state);
-                    return;
-                }
-            }
-        } else {
-            root
-        };
-
-        let Some((term_pid, title)) = is_supported_terminal(term_hwnd) else {
+        let Some((term_hwnd, term_pid, title)) = terminal_window_at_point(pt, overlay) else {
             hide_overlay(state);
             return;
         };
