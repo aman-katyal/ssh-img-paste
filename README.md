@@ -1,8 +1,8 @@
 # SSH Image Paste
 
-A fast Rust Windows system-tray daemon that lets you press normal `Ctrl+V` (or `Ctrl+Shift+V`) in Windows Terminal (and WezTerm, Alacritty, mintty) when your clipboard holds an image and an SSH session is active.
+A fast Rust Windows system-tray daemon that lets you press normal `Ctrl+V` (or `Ctrl+Shift+V`) or drag-and-drop any local file(s) into Windows Terminal (and WezTerm, Alacritty, mintty) when an SSH session is active.
 
-It keeps a pre-warmed persistent `ssh.exe` worker per active host, encodes clipboard DIBs directly to PNG in memory, streams the image to `/tmp/clip-YYYYMMDD-HHMMSS-fff.<ext>` (with `umask 077` so it is `0600`), puts the path in the Windows clipboard, and sends an atomic `Ctrl+V` paste into the terminal.
+It keeps a pre-warmed persistent `ssh.exe` worker per active host, streams clipboard screenshots (`CF_DIB` -> PNG) or any copied/dropped local file(s) directly to `/tmp/clip-...` or `/tmp/drop-HHMMSS-<name>` (with `umask 077` so it is `0600`), puts the remote path(s) in the Windows clipboard, and sends an atomic `Ctrl+V` paste into the terminal.
 
 ## Build
 
@@ -34,7 +34,7 @@ To remove auto-start:
 ## Notes
 
 - Uses `ssh.exe -o BatchMode=yes`, so your SSH host needs key-based authentication (`ssh-agent` or passwordless/key auth).
-- Supports clipboard screenshots/bitmaps (`CF_DIB`) and single copied image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`).
+- Supports clipboard screenshots/bitmaps (`CF_DIB`) and copying or dragging any regular local file(s) (single or multiple).
 - **Portable SSH vs. local separation**: Matches `ssh.exe` sessions to the focused terminal window's process tree (so a separate local terminal window passes `Ctrl+V` through untouched).
 - **Zero-CPU idle & clean teardown**: Sleeps with 0% CPU when no SSH session is active and no terminal is focused (waking via `EVENT_SYSTEM_FOREGROUND`), verifies worker readiness with a `READY` handshake, reaps dead/idle workers, and binds workers to a Windows Job Object (`KILL_ON_JOB_CLOSE`).
 - **Optional `--auto-exit`**: Pass `.\SshImgPaste.exe --auto-exit` if you want the tray daemon itself to exit after 60s with no active SSH sessions.
