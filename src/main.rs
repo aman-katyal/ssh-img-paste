@@ -28,7 +28,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
     DispatchMessageW, GetForegroundWindow, GetMessageW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    EVENT_SYSTEM_DRAGDROPEND, EVENT_SYSTEM_DRAGDROPSTART, EVENT_SYSTEM_FOREGROUND, HHOOK, HICON,
+    EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_DRAGDROPEND, EVENT_SYSTEM_DRAGDROPSTART,
+    EVENT_SYSTEM_FOREGROUND, HHOOK, HICON,
     KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_DESTROY, WM_KEYDOWN,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
@@ -112,7 +113,7 @@ unsafe extern "system" fn win_event_proc(
                 *wake = true;
                 cvar.notify_one();
             }
-        } else if event == EVENT_SYSTEM_DRAGDROPSTART {
+        } else if event == EVENT_SYSTEM_CAPTURESTART || event == EVENT_SYSTEM_DRAGDROPSTART {
             let main_hwnd = state.hwnd.load(Ordering::Relaxed) as HWND;
             PostMessageW(main_hwnd, WM_APP_DRAG_START, 0, 0);
         } else if event == EVENT_SYSTEM_DRAGDROPEND {
@@ -529,7 +530,7 @@ fn main() {
         state.win_event_hook.store(we_hook as isize, Ordering::Relaxed);
 
         let drag_hook = SetWinEventHook(
-            EVENT_SYSTEM_DRAGDROPSTART,
+            EVENT_SYSTEM_CAPTURESTART,
             EVENT_SYSTEM_DRAGDROPEND,
             null_mut(),
             Some(win_event_proc),

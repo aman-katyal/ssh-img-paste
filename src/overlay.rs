@@ -12,11 +12,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetAncestor, GetCursorPos, GetWindowRect, KillTimer,
-    RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, WindowFromPoint, GA_ROOT, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_DROPFILES, WM_PAINT, WNDCLASSW, WS_EX_ACCEPTFILES, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, FindWindowW, GetAncestor, GetCursorPos, GetWindowRect,
+    KillTimer, RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES, WM_PAINT, WNDCLASSW, WS_EX_ACCEPTFILES,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::clipboard::{collect_hdrop_files, PastePayload};
@@ -96,10 +96,19 @@ pub fn handle_drag_start(state: &AppState, main_hwnd: HWND) {
     }
 }
 
+fn is_ole_drag_active() -> bool {
+    let class = to_wide("SysDragImage");
+    unsafe { !FindWindowW(class.as_ptr(), null()).is_null() }
+}
+
 pub fn poll_drag_hover(state: &AppState, main_hwnd: HWND) {
     unsafe {
         if (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) == 0 {
             stop_drag_poll(state, main_hwnd);
+            return;
+        }
+        if !is_ole_drag_active() {
+            hide_overlay(state);
             return;
         }
 
