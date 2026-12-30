@@ -9,7 +9,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
     TRANSPARENT,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetWindowRect, KillTimer, RegisterClassW,
@@ -111,11 +111,14 @@ pub fn poll_drag_hover(state: &AppState, main_hwnd: HWND) {
             return;
         };
 
+        let shift_held = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
         let target = {
             let sessions = state.sessions.read().ok();
             let manual = state.manual_host.read().ok();
             match (sessions, manual) {
-                (Some(snap), Some(m)) => resolve_target(&title, term_pid, &snap, m.as_deref(), true),
+                (Some(snap), Some(m)) => {
+                    resolve_target(&title, term_pid, &snap, m.as_deref(), shift_held)
+                }
                 _ => None,
             }
         };
